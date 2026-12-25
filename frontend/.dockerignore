@@ -1,0 +1,12 @@
+.env*
+*.log
+node_modules
+dist
+test
+tests
+test-results
+e2e
+venv
+.venv
+**/__pycache__
+data

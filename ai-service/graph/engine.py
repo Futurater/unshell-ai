@@ -34,9 +34,11 @@ def build_graph(nodes: list[dict], edges: list[dict]) -> nx.DiGraph:
 
 
 def detect_cycles(graph: nx.DiGraph) -> list[list[str]]:
-    if graph.number_of_nodes() == 0:
-        return []
-    return list(nx.simple_cycles(graph))
+    """Return cyclic groups in linear time, avoiding unbounded cycle enumeration."""
+    return [
+        sorted(group) for group in nx.strongly_connected_components(graph)
+        if len(group) > 1 or graph.has_edge(next(iter(group)), next(iter(group)))
+    ]
 
 
 def calculate_risk_score(
@@ -89,7 +91,7 @@ def calculate_risk_score(
     # ── 4. Smurf / structuring network ───────────────────────────────────────
     smurf_count = sum(
         1 for p in pscs
-        if 15.0 <= float(p.get("ownership_pct", 0)) <= 24.9
+        if 15.0 <= float(p.get("ownership_pct") or 0) <= 24.9
     )
     if smurf_count >= 3:
         score += 25
@@ -150,8 +152,6 @@ def calculate_risk_score(
             fatal_flags.append("HIDDEN_BENEFICIAL_OWNER")
 
     # ── 10. Corporate Veil / Shell Director Array (No PSCs) ───────────────────
-    # If a company has multiple directors but 0 PSCs, they are actively hiding ownership.
-    # This is the exact definition of an offshore veil.
     directors = [n for n in nodes if n.get("role") and "director" in n.get("role").lower()]
     if len(pscs) == 0 and len(directors) >= 3:
         score += 45
@@ -159,47 +159,55 @@ def calculate_risk_score(
         if "HIDDEN_BENEFICIAL_OWNER" not in fatal_flags:
             fatal_flags.append("HIDDEN_BENEFICIAL_OWNER")
 
-    # ── 10. Circular ownership loop (FATAL) ───────────────────────────────────
-    cycles = detect_cycles(graph)
-    if cycles:
+    # Officer appointments and placeholders are not ownership relationships.
+    ownership = build_graph(nodes, [e for e in edges if is_control_edge(e)])
+    cyclic = {node_id for group in detect_cycles(ownership) for node_id in group}
+    if cyclic:
         score += 100
         fatal_flags.append("CIRCULAR_LOOP")
 
-    # ── 11. Nominee Puppet — pass-through entity (FATAL) ─────────────────────
-    # Only flags nodes with BOTH in-degree ≥ 1 AND out-degree ≥ 1 (genuine pass-throughs)
-    puppet_nodes = []
-    for node_id in graph.nodes():
-        if graph.in_degree(node_id) >= 1 and graph.out_degree(node_id) >= 1:
-            node_data = graph.nodes.get(node_id, {})
-            if node_data.get("type") in ("company", "trust"):
+    # Count the intermediate-entity signal only once, tagging every affected node.
+    for node in nodes:
+        key = node["id"]
+        tags = node.setdefault("tags", [])
+        if key in cyclic:
+            if "LOOP" not in tags:
+                tags.append("LOOP")
+        elif (not node.get("is_target") and node.get("type") in ("company", "trust")
+              and ownership.in_degree(key) and ownership.out_degree(key)):
+            if "NOMINEE_PUPPET" not in fatal_flags:
                 score += 75
                 fatal_flags.append("NOMINEE_PUPPET")
-                puppet_nodes.append(node_id)
-                
-                # Tag it for the frontend
-                for n in nodes:
-                    if n["id"] == node_id:
-                        if "tags" not in n: n["tags"] = []
-                        if "NOMINEE_PUPPET" not in n["tags"]:
-                            n["tags"].append("NOMINEE_PUPPET")
-                        break
-                break
-
+            if "PUPPET" not in tags:
+                tags.append("PUPPET")
     return min(score, 100), fatal_flags, cumulative_vectors
 
 
+def is_control_edge(edge: dict) -> bool:
+    # Support older records that predate the relationship field.
+    if edge.get("relationship"):
+        return edge["relationship"] in ("ownership", "control")
+    return (edge.get("source_doc") != "Companies House API (Officers)"
+            and edge.get("label") != "unknown_control")
+
+
 def get_risk_label(score: int) -> str:
-    if score <= 29:   return "LOW_RISK"
-    if score <= 64:   return "MEDIUM_RISK"
-    if score <= 94:   return "HIGH_RISK"
+    if score < 30:
+        return "LOW_RISK"
+    if score < 65:
+        return "MEDIUM_RISK"
+    if score < 95:
+        return "HIGH_RISK"
     return "CRITICAL"
 
 
-def get_action_required(score: int, fatal_flags: list[str], sanctions_hit: bool) -> str:
-    if sanctions_hit or score >= 95:
-        return "File SAR immediately. Block account opening."
-    if score >= 65:
-        return "Escalate to senior compliance officer. Do not open account."
+def decision(score: int, fatal_flags: list[str], screening: str, *, incomplete=False) -> tuple[str, str, str]:
+    """Keep CRN and document outcomes consistent. Never act on a name match alone."""
+    label = get_risk_label(score)
+    if incomplete or screening != "clear" or fatal_flags:
+        return "review_required", label, "Human Review"
+    if score >= 95:
+        return "auto_reject", label, "Immediate Rejection"
     if score >= 30:
-        return "Manual review required. Request additional KYB documents."
-    return "Auto-approved. Standard onboarding may proceed."
+        return "review_required", label, "Human Review"
+    return "complete", label, "Auto-Approve"

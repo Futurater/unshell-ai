@@ -1,50 +1,28 @@
 import express from 'express';
 import multer from 'multer';
-import {
-  investigate,
-  investigateDocument,
-  approveHitl,
-  getHistory,
-  getInvestigationById,
-  deleteInvestigation,
-} from '../controllers/investigateController.js';
+import { rateLimit } from 'express-rate-limit';
+import * as cases from '../controllers/investigateController.js';
 import { protect, optionalProtect } from '../middleware/auth.js';
+import { recentActivity } from '../services/audit.js';
 
 const router = express.Router();
-
-// multer: keep uploaded PDFs in memory (stream straight to Python microservice)
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * 1024 * 1024 }, // 50 MB cap
-  fileFilter: (_req, file, cb) => {
-    if (file.mimetype === 'application/pdf') {
-      cb(null, true);
-    } else {
-      cb(new Error('Only PDF files are accepted'), false);
-    }
-  },
-});
+  limits: { fileSize: 50 * 1024 * 1024, files: 1, fields: 1, fieldSize: 100 },
+}).single('file');
+const runLimit = rateLimit({ windowMs: 60_000, limit: 10,
+  message: { error: 'Too many investigations. Try again in one minute.' } });
+const handle = fn => (req, res, next) => fn(req, res).catch(next);
 
-// ── Investigation routes ────────────────────────────────────────────────────
-
-// CRN-based investigation (attaches user if authenticated to scope saved result)
-router.post('/investigate', optionalProtect, investigate);
-
-// PDF document upload flow
-router.post('/investigate/document', optionalProtect, upload.single('file'), investigateDocument);
-
-// HITL (Human-in-the-Loop) resume — forwards to Python /approve/:threadId
-router.post('/approve/:threadId', optionalProtect, upload.single('file'), approveHitl);
-
-// ── History routes (Strictly protected & scoped to the authenticated user) ──
-
-// List investigations for current user (paginated)
-router.get('/history', protect, getHistory);
-
-// Single investigation by MongoDB _id (verified to belong to current user)
-router.get('/history/:id', protect, getInvestigationById);
-
-// Delete an investigation belonging to the current user
-router.delete('/history/:id', protect, deleteInvestigation);
-
+router.param('id', (_req, res, next, id) => /^[a-f\d]{24}$/i.test(id) ? next() : res.sendStatus(404));
+router.post('/investigate', runLimit, optionalProtect, handle(cases.investigate));
+router.post('/investigate/document', runLimit, optionalProtect, upload, handle(cases.investigateDocument));
+router.post('/approve/:id', runLimit, protect, upload, handle(cases.approveHitl));
+router.get('/progress/:progressId', handle(cases.getProgress));
+router.get('/activity', protect, recentActivity);
+router.get('/history', protect, handle(cases.getHistory));
+router.get('/history/:id', protect, handle(cases.getInvestigationById));
+router.post('/history/:id/ask', runLimit, protect, handle(cases.askCase));
+router.post('/history/:id/reviews', protect, handle(cases.reviewCase));
+router.delete('/history/:id', protect, handle(cases.deleteInvestigation));
 export default router;

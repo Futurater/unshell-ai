@@ -1,209 +1,200 @@
-import {
-  runInvestigationByAPI,
-  runInvestigationByDocument,
-  resumeInvestigation as resumeFromAI,
-} from '../services/aiServiceClient.js';
-import Investigation from '../models/Investigation.js';
+import { askModel } from '../services/assistant.js';
+import Watch from '../models/Watch.js';
 import mongoose from 'mongoose';
+import Investigation from '../models/Investigation.js';
+import { audit } from '../services/audit.js';
+import * as ai from '../services/aiServiceClient.js';
 
-// ── Helper: persist to MongoDB if connected ────────────────────────────────
-async function saveInvestigation(crn, result, source = 'api', userId = null, userEmail = null) {
-  if (mongoose.connection.readyState !== 1) return; // Skip if not connected
+export function normalizeCrn(value) {
+  if (typeof value !== 'string') return null;
+  const crn = value.replace(/[\s-]/g, '').toUpperCase();
+  if (/^\d{1,8}$/.test(crn)) return crn.padStart(8, '0');
+  return /^(?:[A-Z]\d{7}|[A-Z]{2}[A-Z0-9]{6})$/.test(crn) ? crn : null;
+}
 
+// Keep API and case archive representations in one place. Guest uploads are transient.
+export async function saveInvestigation(crn, result, source = 'api', userId, userEmail, parentId) {
+  if (!userId) return null;
+  const doc = await Investigation.create({
+    crn, source, userId, userEmail, parentId,
+    companyName: result.graph?.nodes?.find(n => n.is_target)?.label ?? result.graph?.nodes?.[0]?.label,
+    riskScore: result.risk_score,
+    riskLabel: result.risk_label,
+    verdict: result.action_required ?? result.verdict,
+    resolvedUbo: result.resolved_ubo,
+    sanctionsHit: result.sanctions_hit,
+    sanctionsStatus: result.sanctions_status,
+    sanctionsDetail: result.sanctions_detail,
+    status: result.status,
+    confidenceScore: result.confidence_score,
+    documentType: result.document_type, warnings: result.warnings, extractionConfidence: result.extraction_confidence,
+    pdfVerified: result.pdf_verified,
+    uboType: result.ubo_type,
+    officers: result.officers,
+    isDeadEnd: result.is_dead_end,
+    graph: result.graph,
+    cumulativeVectors: result.cumulative_vectors ?? result.flags,
+    fatalFlags: result.fatal_flags,
+    stats: result.stats,
+  });
+  await audit(parentId ? 'case.supplemented' : 'case.created', userId, doc._id);
+  return doc;
+}
+
+export function caseResult(doc) {
+  return {
+    crn: doc.crn, source: doc.source, status: doc.status ?? 'review_required',
+    thread_id: String(doc._id), saved_id: doc._id, saved_at: doc.createdAt,
+    parent_id: doc.parentId, reviews: doc.reviews ?? [], reviewStatus: doc.reviewStatus ?? 'pending',
+    risk_score: doc.riskScore ?? null,
+    risk_label: doc.sanctionsStatus ? doc.riskLabel : 'LEGACY_SCORE',
+    action_required: doc.sanctionsStatus ? doc.verdict : 'Human Review',
+    confidence_score: doc.confidenceScore,
+    document_type: doc.documentType, warnings: doc.warnings ?? [], extraction_confidence: doc.extractionConfidence,
+    pdf_verified: doc.pdfVerified,
+    ubo_type: doc.uboType,
+    officers: doc.officers ?? [],
+    resolved_ubo: doc.resolvedUbo,
+    sanctions_hit: doc.sanctionsHit ?? false,
+    sanctions_status: doc.sanctionsStatus ?? (doc.sanctionsHit ? 'potential_match' : 'unavailable'),
+    sanctions_detail: doc.sanctionsDetail ?? '',
+    is_dead_end: doc.isDeadEnd ?? false,
+    fatal_flags: doc.fatalFlags ?? [],
+    cumulative_vectors: doc.cumulativeVectors?.length ? doc.cumulativeVectors : (doc.flags ?? []),
+    graph: doc.graph ?? { nodes: [], edges: [] },
+    stats: doc.stats ?? {},
+  };
+}
+
+const validProgress = id => /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(id);
+export async function getProgress(req, res) {
+  if (!validProgress(req.params.progressId)) return res.sendStatus(400);
   try {
-    const doc = await Investigation.create({
-      crn,
-      companyName:  result.graph?.nodes?.[0]?.label ?? null,
-      riskScore:    result.risk_score   ?? null,
-      riskLabel:    result.risk_label   ?? null,
-      verdict:      result.verdict      ?? null,
-      resolvedUbo:  result.resolved_ubo ?? null,
-      sanctionsHit: result.sanctions_hit ?? false,
-      isDeadEnd:    result.is_dead_end  ?? false,
-      graph:        result.graph        ?? null,
-      flags:        result.flags        ?? [],
-      fatalFlags:   result.fatal_flags  ?? [],
-      stats:        result.stats        ?? null,
-      source,
-      userId:       userId || null,
-      userEmail:    userEmail || null,
-    });
-    console.log(`[Mongo] Saved investigation for CRN: ${crn} (user: ${userEmail || 'anonymous'})`);
-    return doc;
-  } catch (err) {
-    // Non-fatal — investigation result still returned to client
-    console.error('[Mongo] Failed to save investigation:', err.message);
-    return null;
+    const { stage, percent } = await ai.progress(req.params.progressId);
+    res.json({ stage, percent });
+  } catch {
+    res.sendStatus(204);
   }
 }
 
-// ── POST /api/investigate  (CRN-based) ─────────────────────────────────────
-export async function investigate(req, res) {
-  const { crn } = req.body;
-
-  if (!crn || typeof crn !== 'string' || !crn.trim()) {
-    return res.status(400).json({ error: 'crn is required' });
+function providerError(res, error) {
+  const status = error.response?.status;
+  if ([400, 404, 422].includes(status)) {
+    return res.status(status).json({ error: 'Unable to resolve this company or extract evidence. Check your input.' });
   }
-
-  const cleanCrn = crn.trim().toUpperCase();
-  const userId = req.user?._id ?? null;
-  const userEmail = req.user?.email ?? null;
-  console.log(`\n[Express] Investigating CRN: ${cleanCrn} for user: ${userEmail || 'anonymous'}`);
-
-  try {
-    const result = await runInvestigationByAPI(cleanCrn);
-    const savedDoc = await saveInvestigation(cleanCrn, result, 'api', userId, userEmail);
-    return res.json({
-      ...result,
-      saved_id: savedDoc?._id ?? null,
-      saved_at: savedDoc?.createdAt ?? null,
-    });
-  } catch (err) {
-    console.error('[Express] investigate error:', err.message);
-
-    // Surface the Python service's error detail to the client
-    const detail = err.response?.data?.detail ?? err.message;
-    const status = err.response?.status ?? 500;
-    return res.status(status).json({ error: detail });
+  if (status === 429) return res.status(429).json({ error: 'Registry busy. Please try again later.' });
+  if (status === 504 || error.code === 'ECONNABORTED') {
+    return res.status(504).json({ error: 'The investigation timed out. Try again later.' });
   }
+  return res.status(502).json({ error: 'Investigation service unavailable. Please try again later.' });
 }
 
-// ── POST /api/investigate/document  (PDF upload) ───────────────────────────
-export async function investigateDocument(req, res) {
-  if (!req.file) {
-    return res.status(400).json({ error: 'No PDF file attached' });
-  }
-
-  const userId = req.user?._id ?? null;
-  const userEmail = req.user?.email ?? null;
-  console.log(`\n[Express] Document investigation: ${req.file.originalname} for user: ${userEmail || 'anonymous'}`);
-
+async function run(req, res, source, parent) {
+  const id = req.get('X-Progress-Id');
+  const progressId = validProgress(id) ? id : undefined;
+  let crn = parent?.crn;
+  let result;
   try {
-    const result = await runInvestigationByDocument(
-      req.file.buffer,
-      req.file.originalname
-    );
-    // Use resolved company name or filename as identifier when no CRN
-    const crn = result.crn || req.file.originalname;
-    const savedDoc = await saveInvestigation(crn, result, 'document', userId, userEmail);
-    return res.json({
-      ...result,
-      saved_id: savedDoc?._id ?? null,
-      saved_at: savedDoc?.createdAt ?? null,
-    });
-  } catch (err) {
-    console.error('[Express] investigateDocument error:', err.message);
-    const detail = err.response?.data?.detail ?? err.message;
-    const status = err.response?.status ?? 500;
-    return res.status(status).json({ error: detail });
+    if (parent || source === 'document') {
+      if (req.file?.buffer.subarray(0, 5).toString() !== '%PDF-') {
+        return res.status(400).json({ error: 'Attach a valid PDF file.' });
+      }
+      const { buffer, originalname } = req.file;
+      const filename = originalname.replace(/[\r\n"]/g, '_').slice(0, 150);
+      result = parent
+        ? await ai.resumeInvestigation(String(parent._id), buffer, filename, caseResult(parent), progressId)
+        : await ai.runInvestigationByDocument(buffer, filename, progressId);
+      crn ||= result.crn || filename;
+    } else {
+      crn = normalizeCrn(req.body?.crn);
+      if (!crn) return res.status(400).json({ error: 'Invalid UK company number.' });
+      result = await ai.runInvestigationByAPI(crn, progressId);
+    }
+    if (!Array.isArray(result.graph?.nodes) || !Array.isArray(result.graph?.edges)) {
+      throw new Error('Invalid graph response');
+    }
+  } catch (error) {
+    return providerError(res, error);
   }
+  const saved = await saveInvestigation(crn, result, source, req.user?._id, req.user?.email, parent?._id);
+  res.json({ ...result, crn, source, saved_id: saved?._id ?? null, saved_at: saved?.createdAt ?? null,
+    thread_id: saved ? String(saved._id) : result.thread_id, parent_id: parent?._id });
 }
 
-// ── POST /api/approve/:threadId  (HITL resume) ─────────────────────────────
+export const investigate = (req, res) => run(req, res, 'api');
+export const investigateDocument = (req, res) => run(req, res, 'document');
+
+function owned(req) {
+  return { _id: req.params.id, userId: req.user._id };
+}
+
 export async function approveHitl(req, res) {
-  const { threadId } = req.params;
-
-  if (!req.file) {
-    return res.status(400).json({ error: 'No PDF file attached' });
-  }
-
-  try {
-    const result = await resumeFromAI(
-      threadId,
-      req.file.buffer,
-      req.file.originalname
-    );
-    return res.json(result);
-  } catch (err) {
-    const status = err.response?.status ?? 500;
-    const detail = err.response?.data?.detail ?? err.message;
-    return res.status(status).json({ error: detail });
-  }
+  const parent = await Investigation.findOne(owned(req)).lean();
+  if (!parent) return res.sendStatus(404);
+  if (!parent.isDeadEnd) return res.status(409).json({ error: 'This case is not awaiting evidence.' });
+  return run(req, res, parent.source, parent);
 }
 
-// ── GET /api/history ───────────────────────────────────────────────────────
-// STRICT USER SCOPING: Users only see investigations they created!
 export async function getHistory(req, res) {
-  if (mongoose.connection.readyState !== 1) {
-    return res.status(503).json({ error: 'Database not connected' });
-  }
-
-  if (!req.user?._id) {
-    return res.status(401).json({ error: 'Authentication required to view your saved investigations.' });
-  }
-
-  try {
-    const limit  = Math.min(parseInt(req.query.limit)  || 20, 100);
-    const skip   = Math.max(parseInt(req.query.skip)   || 0,  0);
-
-    const filter = { userId: req.user._id };
-
-    const [investigations, total] = await Promise.all([
-      Investigation.find(filter)
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .select('-graph -stats'),  // Omit heavy fields in list view
-      Investigation.countDocuments(filter),
-    ]);
-
-    return res.json({ total, skip, limit, investigations });
-  } catch (err) {
-    console.error('[Express] getHistory error:', err.message);
-    return res.status(500).json({ error: 'Failed to fetch your investigation history' });
-  }
+  const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || 20, 100));
+  const skip = Math.max(parseInt(req.query.skip, 10) || 0, 0);
+  const filter = { userId: req.user._id };
+  const [investigations, total] = await Promise.all([
+    Investigation.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit)
+      .select('crn companyName riskScore riskLabel source reviewStatus sanctionsStatus createdAt').lean(),
+    Investigation.countDocuments(filter),
+  ]);
+  res.json({ total, skip, limit, investigations });
 }
 
-// ── GET /api/history/:id ───────────────────────────────────────────────────
-// STRICT USER SCOPING: Verifies that the investigation belongs to this user
 export async function getInvestigationById(req, res) {
-  if (mongoose.connection.readyState !== 1) {
-    return res.status(503).json({ error: 'Database not connected' });
-  }
-
-  if (!req.user?._id) {
-    return res.status(401).json({ error: 'Authentication required to access this investigation.' });
-  }
-
-  try {
-    // Only return the document if it belongs to the authenticated user
-    const doc = await Investigation.findOne({
-      _id: req.params.id,
-      userId: req.user._id,
-    });
-
-    if (!doc) {
-      return res.status(404).json({ error: 'Investigation record not found or access denied.' });
-    }
-    return res.json(doc);
-  } catch (err) {
-    return res.status(500).json({ error: 'Failed to fetch investigation' });
-  }
+  const doc = await Investigation.findOne(owned(req)).lean();
+  if (!doc) return res.sendStatus(404);
+  await audit('case.opened', req.user._id, doc._id);
+  res.json(caseResult(doc));
 }
 
-// ── DELETE /api/history/:id ────────────────────────────────────────────────
-// STRICT USER SCOPING: Allows user to delete their own saved investigation
+export async function reviewCase(req, res) {
+  const { decision, text } = req.body ?? {};
+  if (!['note', 'approved', 'escalated', 'rejected'].includes(decision) ||
+      typeof text !== 'string' || !text.trim() || text.length > 2000) {
+    return res.status(400).json({ error: 'Include a review note of 1–2,000 characters.' });
+  }
+  const update = { $push: { reviews: { decision, text: text.trim() } } };
+  if (decision !== 'note') update.$set = { reviewStatus: decision };
+  const filter = owned(req);
+  if (decision === 'approved') Object.assign(filter, {
+    sanctionsStatus: 'clear', sanctionsHit: { $ne: true }, isDeadEnd: { $ne: true },
+  });
+  const doc = await Investigation.findOneAndUpdate(filter, update, { new: true, runValidators: true }).lean();
+  if (!doc) return res.status(404).json({ error: 'Case unavailable or screening incomplete.' });
+  await audit('case.' + decision, req.user._id, doc._id);
+  res.json(caseResult(doc));
+}
+
 export async function deleteInvestigation(req, res) {
-  if (mongoose.connection.readyState !== 1) {
-    return res.status(503).json({ error: 'Database not connected' });
+  if (await Watch.exists({ userId: req.user._id, caseId: req.params.id })) {
+    return res.status(409).json({ error: 'Remove this company from your watchlist first.' });
   }
+  const doc = await Investigation.findOneAndDelete(owned(req));
+  if (!doc) return res.sendStatus(404);
+  await audit('case.deleted', req.user._id, doc._id);
+  res.json({ success: true });
+}
 
-  if (!req.user?._id) {
-    return res.status(401).json({ error: 'Authentication required.' });
+export async function askCase(req, res) {
+  const { question } = req.body ?? {};
+  if (!process.env.ASSISTANT_API_KEY) return res.status(503).json({ error: 'Gemini is not configured.' });
+  if (typeof question !== 'string' || !question.trim() || question.length > 500) {
+    return res.status(400).json({ error: 'Ask a question of up to 500 characters.' });
   }
-
+  const doc = await Investigation.findOne(owned(req)).lean();
+  if (!doc) return res.sendStatus(404);
   try {
-    const doc = await Investigation.findOneAndDelete({
-      _id: req.params.id,
-      userId: req.user._id,
-    });
-
-    if (!doc) {
-      return res.status(404).json({ error: 'Investigation record not found or already deleted.' });
-    }
-
-    return res.json({ success: true, message: 'Investigation record deleted successfully.' });
-  } catch (err) {
-    return res.status(500).json({ error: 'Failed to delete investigation' });
+    const facts = await askModel(doc, question.trim());
+    await audit('case.assistant', req.user._id, doc._id);
+    res.json({ facts });
+  } catch {
+    res.status(502).json({ error: 'Gemini is unavailable.' });
   }
 }

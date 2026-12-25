@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 
 export default function AuthModal({ isOpen, onClose }) {
-  const { login, register, demoLogin } = useAuth();
+  const { login, register } = useAuth();
   const [mode, setMode] = useState('login'); // 'login' | 'register'
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -30,19 +30,6 @@ export default function AuthModal({ isOpen, onClose }) {
     }
   }
 
-  async function handleDemo() {
-    setError(null);
-    setIsSubmitting(true);
-    try {
-      await demoLogin();
-      onClose();
-    } catch (err) {
-      setError(err.message || 'Demo authentication failed');
-    } finally {
-      setIsSubmitting(false);
-    }
-  }
-
   return (
     <div
       onClick={onClose}
@@ -64,7 +51,7 @@ export default function AuthModal({ isOpen, onClose }) {
         className="has-pin has-pin--top-left has-pin--top-right has-pin--bottom-left has-pin--bottom-right"
         style={{
           width: '100%',
-          maxWidth: 440,
+          maxWidth: 440, maxHeight: '94dvh', overflowY: 'auto',
           background: 'var(--bg-card)',
           border: '1px solid var(--border-strong)',
           boxShadow: '0 24px 64px rgba(0,0,0,0.8), 0 0 30px rgba(192,254,4,0.08)',
@@ -276,12 +263,13 @@ export default function AuthModal({ isOpen, onClose }) {
                 textTransform: 'uppercase',
               }}
             >
-              ACCESS_KEY / PASSWORD
+              Password {mode === 'register' && '· 12 characters minimum'}
             </label>
             <input
               type="password"
               required
-              minLength={6}
+              minLength={mode === 'register' ? 12 : 1}
+              autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
               value={password}
               onChange={e => setPassword(e.target.value)}
               placeholder="••••••••••••"
@@ -330,41 +318,6 @@ export default function AuthModal({ isOpen, onClose }) {
           </button>
         </form>
 
-        {/* Divider */}
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 12,
-            margin: '22px 0 16px',
-            color: 'var(--text-muted)',
-            fontFamily: 'var(--font-mono)',
-            fontSize: 10,
-          }}
-        >
-          <div style={{ flex: 1, height: 1, background: 'var(--border-hairline)' }} />
-          <span>FAST PASS EVALUATION</span>
-          <div style={{ flex: 1, height: 1, background: 'var(--border-hairline)' }} />
-        </div>
-
-        {/* 1-Click Demo Login */}
-        <button
-          type="button"
-          onClick={handleDemo}
-          disabled={isSubmitting}
-          className="dotted-btn"
-          style={{
-            width: '100%',
-            height: 42,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: 8,
-          }}
-        >
-          <span style={{ color: 'var(--accent-lime)' }}>⚡</span>
-          <span>1-CLICK DEMO OPERATOR (ANALYST@UNSHELL.AI)</span>
-        </button>
       </div>
     </div>
   );

@@ -353,3 +353,37 @@ html, body, #root {
 .react-flow__controls-button:last-child {
   border-bottom: none !important;
 }
+
+.case-notice {
+  position: fixed;
+  z-index: 10000;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--jet-black);
+  color: white;
+  padding: 13px 20px;
+  border-radius: 6px;
+  font-size: 14px;
+  max-width: 90vw;
+  cursor: pointer;
+}
+@media print { .case-notice { display: none; } }
+
+.gateway > nav > div:last-child > div > div { max-width: 250px; overflow: hidden; }
+@media (max-width: 960px) {
+  .gateway > nav { padding: 0 14px !important; }
+  .gateway > nav > div:last-child > div > div, .gateway > nav > div:last-child > button:has(+ div), .gateway > nav > div:last-child > button:has(+ button:last-child),
+  .gateway > nav > div:first-child > div:nth-child(2) { display: none !important; }
+  .gateway > main { padding: 90px 16px 30px !important; justify-content: start !important; }
+  .gateway > main > div:first-child { grid-template-columns: minmax(0, 1fr) !important; gap: 40px !important; }
+  .gateway > main > div:first-child > div:last-child { grid-row: 1; }
+  .gateway > main .has-pin { padding: 22px 16px !important; }
+  .gateway > main > div:first-child > div:first-child { max-width: 100%; }
+}
+@media (max-width: 570px) {
+  .gateway > nav > div:last-child { gap: 6px !important; }
+  .gateway > nav > div:last-child > button { font-size: 10px !important; padding: 8px !important; }
+  .gateway > nav > div:first-child > div:first-child > div:last-child { display: none !important; }
+  .gateway > main .has-pin button { white-space: normal; font-size: 10px !important; }
+}

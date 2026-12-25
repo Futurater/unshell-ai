@@ -1,14 +1,4 @@
-"""
-ch_parser.py — Production-grade Companies House ownership parser.
-Zero AI. Deterministic. Handles every edge case for real KYB/AML use.
-
-Key design decisions:
-- Corporate PSCs registered at "Companies House" → UK domestic (not offshore)
-- Empty/missing jurisdiction → safe domestic default (never false-positive offshore)
-- Individual vs corporate PSC types correctly distinguished
-- Node jurisdiction display is always clean and human-readable
-- Officers are sidebar metadata only — NOT graph nodes
-"""
+"""Map Companies House directors and controllers to separate relationship types."""
 import re
 from typing import Optional
 
@@ -87,9 +77,8 @@ def _normalize_jurisdiction(raw: Optional[str]) -> tuple[str, bool]:
         return "Unknown", False
 
     # Rule 2: any UK registry variation
-    for uk in _UK_REGISTRY:
-        if uk in clean:
-            return "United Kingdom", False
+    if clean in _UK_REGISTRY:
+        return "United Kingdom", False
 
     # Rule 3: known offshore keywords
     for kw in _OFFSHORE_KEYWORDS:
@@ -117,13 +106,6 @@ def parse_companies_house_data(raw: dict) -> tuple[list[dict], list[dict], list[
     """
     Convert Companies House API response to (nodes, edges, officers).
 
-    Graph contains ONLY:
-      - The target company node
-      - PSC (beneficial ownership) nodes + edges
-
-    Officers are excluded from the ownership graph — they are operational
-    appointments only and pollute the beneficial ownership picture.
-    Officers are returned as a separate list for sidebar display.
     """
     nodes: list[dict] = []
     edges: list[dict] = []
@@ -146,6 +128,7 @@ def parse_companies_house_data(raw: dict) -> tuple[list[dict], list[dict], list[
         "incorporation_date": raw.get("incorporation_date"),
         "sic_codes": raw.get("sic_codes", []),
         "is_target": True,
+        "crn": crn,
         "tags": [],
     })
 
@@ -180,7 +163,8 @@ def parse_companies_house_data(raw: dict) -> tuple[list[dict], list[dict], list[
 
         natures: list[str] = psc.get("natures_of_control", [])
         ownership_pct: float = psc.get("ownership_pct", _parse_ownership_pct(natures))
-        ownership_band: str = psc.get("ownership_band", natures[0] if natures else "")
+        ownership_band = next((n for n in psc.get("natures_clean", [])
+                               if "ownership" in n.lower()), None)
 
         # Build tags
         tags: list[str] = []
@@ -198,19 +182,23 @@ def parse_companies_house_data(raw: dict) -> tuple[list[dict], list[dict], list[
             "incorporation_date": None,
             "sic_codes": [],
             "is_offshore": is_offshore,
-            "ownership_pct": ownership_pct,
+            "registration_number": psc.get("registration_number"),
+            "ownership_pct": ownership_pct or None,
+            "ownership_band": ownership_band,
             "natures_of_control": natures,
             "tags": tags,
         })
 
         # Evidence snippet for KYC audit trail
-        nature_str = ", ".join(natures) if natures else f"{ownership_pct}% ownership"
+        nature_str = ", ".join(natures) if natures else "Control basis not disclosed"
         edges.append({
             "id": f"edge_{psc_id}_to_{company_id}",
             "source": psc_id,
             "target": company_id,
             "label": "significant_control",
-            "ownership_pct": ownership_pct,
+            "relationship": "control",
+            "ownership_pct": ownership_pct or None,
+            "ownership_band": ownership_band,
             "trust_score": 1.0,
             "evidence_snippet": f"PSC filing — {nature_str}",
             "source_doc": "Companies House API",
@@ -236,7 +224,8 @@ def parse_companies_house_data(raw: dict) -> tuple[list[dict], list[dict], list[
             "source": node_id,
             "target": company_id,
             "label": "unknown_control",
-            "ownership_pct": 0.0,
+            "relationship": "unknown",
+            "ownership_pct": None,
             "trust_score": 0.0,
             "evidence_snippet": "No PSC registered with Companies House",
             "source_doc": "Companies House API",
@@ -269,11 +258,11 @@ def parse_companies_house_data(raw: dict) -> tuple[list[dict], list[dict], list[
         
         existing_psc_node = None
         for n in nodes:
-            if n["type"] == "company" and getattr(n, "is_target", False): continue
+            if n.get("is_target") or n.get("type") == "unknown":
+                continue
             clean_n = n["label"].lower().replace(",", " ").replace(".", " ")
             n_parts = set(clean_n.split())
-            # If the officer name and PSC name share at least 2 words (e.g. First Last), they are likely the same
-            if len(o_parts & n_parts) >= 2 or clean_n == clean_o_name:
+            if o_parts == n_parts and n['type'] == ('company' if o.get('is_corporate') else 'individual'):
                 existing_psc_node = n
                 break
                 
@@ -283,12 +272,7 @@ def parse_companies_house_data(raw: dict) -> tuple[list[dict], list[dict], list[
             # Find the existing edge for this PSC and merge the exact string labels
             for edge in edges:
                 if edge["source"] == existing_psc_node["id"] and edge["target"] == company_id:
-                    # Update label to show BOTH ownership % and role, e.g. "Director, 75%"
-                    if edge["ownership_pct"] is not None:
-                        edge["label"] = f"{role_label}, {edge['ownership_pct']}%"
-                    else:
-                        edge["label"] = f"{role_label}, {edge['label']}"
-                    
+                    edge["label"] = f"{role_label}, significant control"
                     # Also append the evidence
                     edge["evidence_snippet"] += f" | Also appointed {role_label} on {o.get('appointment_date') or 'Unknown'}"
                     break
@@ -301,7 +285,7 @@ def parse_companies_house_data(raw: dict) -> tuple[list[dict], list[dict], list[
         # Risk level logic
         risk_level = "NOMINEE_RISK" if o.get("is_corporate") else "NORMAL"
         # Jurisdiction extraction for officers
-        raw_juris = o.get("country_of_residence") or o.get("address", {}).get("country") or "United Kingdom"
+        raw_juris = o.get("country_of_residence") or o.get("address", {}).get("country") or "Unknown"
         display_juris, is_offshore_officer = _normalize_jurisdiction(raw_juris)
 
         nodes.append({
@@ -322,6 +306,7 @@ def parse_companies_house_data(raw: dict) -> tuple[list[dict], list[dict], list[
             "source": node_id,
             "target": company_id,
             "label": role_label,
+            "relationship": "officer",
             "ownership_pct": None,
             "trust_score": 1.0,
             "evidence_snippet": f"Appointed {role_label} on {o.get('appointment_date') or 'Unknown'}",

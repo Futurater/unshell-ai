@@ -1,85 +1,47 @@
+import sqlite3
+
 import pytest
-import networkx as nx
-from graph_engine import (
-    build_graph,
-    calculate_risk_vectors,
-    compute_final_score,
-    export_cytoscape,
-    RISK_CIRCULAR_OWNERSHIP,
-    RISK_HIGH_RISK_JURISDICTION,
-    RISK_OFFSHORE_SHELL,
-    RISK_AI_UNVERIFIED
-)
 
-def get_test_data():
-    nodes = [
-        {"id": "n1", "label": "Corp A", "jurisdiction": "bvi", "trust_score": 1.0},
-        {"id": "n2", "label": "Corp B", "jurisdiction": "iran", "trust_score": 1.0},
-        {"id": "n3", "label": "Corp C", "jurisdiction": "uk", "trust_score": 0.5},
-        {"id": "n4", "label": "Safe Corp", "jurisdiction": "us", "trust_score": 1.0}
-    ]
-    edges = [
-        {"source": "n1", "target": "n2", "label": "owns", "ownership_pct": 50},
-        {"source": "n2", "target": "n3", "label": "owns", "ownership_pct": 100},
-        {"source": "n3", "target": "n1", "label": "owns", "ownership_pct": 30}, # Cycle!
-        {"source": "n4", "target": "n1", "label": "owns", "ownership_pct": 100}
-    ]
-    return nodes, edges
+from agent import screening
+from graph.engine import build_graph, calculate_risk_score, decision, get_risk_label
 
-def test_g1_build_graph():
-    nodes, edges = get_test_data()
-    G = build_graph(nodes, edges)
-    
-    assert isinstance(G, nx.DiGraph)
-    assert len(G.nodes) == 4
-    assert len(G.edges) == 4
-    assert G.nodes["n1"]["jurisdiction"] == "bvi"
 
-def test_g2_risk_vectors():
-    nodes, edges = get_test_data()
-    G = build_graph(nodes, edges)
-    G_risk = calculate_risk_vectors(G)
-    
-    # n1: bvi (offshore) + cycle
-    assert "OFFSHORE_SHELL_ENTITY" in G_risk.nodes["n1"]["risk_vectors"]
-    assert "CIRCULAR_OWNERSHIP_DETECTED" in G_risk.nodes["n1"]["risk_vectors"]
-    assert G_risk.nodes["n1"]["base_risk"] == RISK_OFFSHORE_SHELL + RISK_CIRCULAR_OWNERSHIP
-    
-    # n2: iran (high risk) + cycle
-    assert "HIGH_RISK_JURISDICTION" in G_risk.nodes["n2"]["risk_vectors"]
-    assert G_risk.nodes["n2"]["base_risk"] == RISK_HIGH_RISK_JURISDICTION + RISK_CIRCULAR_OWNERSHIP
-    
-    # n3: uk (safe) + low trust + cycle
-    assert "AI_UNVERIFIED_CLAIM" in G_risk.nodes["n3"]["risk_vectors"]
-    assert G_risk.nodes["n3"]["base_risk"] == RISK_AI_UNVERIFIED + RISK_CIRCULAR_OWNERSHIP
-    
-    # n4: us (safe) + no cycle (it only points to cycle)
-    assert G_risk.nodes["n4"]["base_risk"] == 0.0
-    assert len(G_risk.nodes["n4"]["risk_vectors"]) == 0
+@pytest.mark.parametrize("score,label", [
+    (0, "LOW_RISK"), (29, "LOW_RISK"), (30, "MEDIUM_RISK"), (64, "MEDIUM_RISK"),
+    (65, "HIGH_RISK"), (94, "HIGH_RISK"), (95, "CRITICAL"), (100, "CRITICAL"),
+])
+def test_labels(score, label):
+    assert get_risk_label(score) == label
+    for status in ["unavailable", "pending", "potential_match"]:
+        assert decision(score, [], status) == ("review_required", label, "Human Review")
+    assert decision(score, [], "clear", incomplete=True)[0] == "review_required"
+    assert (decision(score, [], "clear")[2] == "Auto-Approve") == (score < 30)
 
-def test_g3_compute_score():
-    nodes, edges = get_test_data()
-    G = build_graph(nodes, edges)
-    G_risk = calculate_risk_vectors(G)
-    
-    final_score = compute_final_score(G_risk)
-    
-    # Highest risk node is n2 (25 + 40 = 65)
-    # wait n1 is 15 + 40 = 55
-    # n3 is 20 + 40 = 60
-    assert final_score == 65.0
 
-def test_g4_export_cytoscape():
-    nodes, edges = get_test_data()
-    G = build_graph(nodes, edges)
-    G_risk = calculate_risk_vectors(G)
-    
-    cyto = export_cytoscape(G_risk)
-    assert "elements" in cyto
-    # 4 nodes + 4 edges = 8 elements
-    assert len(cyto["elements"]) == 8
-    
-    # Verify strict formatting
-    n1_element = next(e for e in cyto["elements"] if e["data"].get("id") == "n1")
-    assert n1_element["data"]["jurisdiction"] == "bvi"
-    assert n1_element["data"]["riskScore"] == 55.0
+def test_cycle_requires_control_edges():
+    nodes = [{"id": key, "type": "company"} for key in "ab"]
+    edges = [{"source": "a", "target": "b", "relationship": "ownership"},
+             {"source": "b", "target": "a", "relationship": "officer"}]
+
+    def score():
+        return calculate_risk_score(nodes, edges, build_graph(nodes, edges), None, [], "", [], [])
+
+    assert "CIRCULAR_LOOP" not in score()[1]
+    edges[1]["relationship"] = "control"
+    assert "CIRCULAR_LOOP" in score()[1]
+    assert all("LOOP" in node["tags"] for node in nodes)
+
+
+def test_screening_coverage(monkeypatch, tmp_path):
+    path = tmp_path / "test.db"
+    monkeypatch.setattr(screening, "DATABASE", path)
+    assert screening.query_ofac("Unknown")[0] == "pending"
+    assert screening.query_ofac("J Smith")[0] == "unavailable"
+    assert not path.exists()
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE sdn_list(name TEXT)")
+        assert screening.query_ofac("J Smith")[0] == "unavailable"
+        db.execute("INSERT INTO sdn_list VALUES ('Jane Smith')")
+    assert screening.query_ofac("J Smith")[0] == "potential_match"
+    assert screening.query_ofac("Jane Smith")[0] == "potential_match"
+    assert screening.query_ofac("Casey Jones")[0] == "clear"

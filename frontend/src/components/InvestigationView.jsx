@@ -1,263 +1,136 @@
-import { useState, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import GraphCanvas from './GraphCanvas';
 import EvidencePanel from './EvidencePanel';
 import RiskScoreboard from './RiskScoreboard';
 import EntitySidebar from './EntitySidebar';
-import { useAuth } from '../context/AuthContext';
+import CaseAssistant from './CaseAssistant';
+import CaseReport, { ReportGraph } from './CaseReport';
+import { entityRole, graphModel, pretty } from './caseGraph';
+import './case.css';
 
-export default function InvestigationView({
-  data,
-  crn = '',
-  onReset = () => {},
-  onUploadDocument = () => {},
-}) {
-  const { user } = useAuth();
-  const [selectedEdge, setSelectedEdge] = useState(null);
-  const [selectedNodeId, setSelectedNodeId] = useState(null);
-  const [activeFilters, setActiveFilters] = useState([]);
+export default function InvestigationView({ data, crn, onReset, onDashboard, onWatch, onSupplement }) {
+  const model = useMemo(() => graphModel(data.graph), [data.graph]);
+  const [selected, setSelected] = useState(null);
+  const [selectedEdge, setEdge] = useState(null);
+  const [collapsed, setCollapsed] = useState(new Set());
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState('');
+  const [showReport, setReport] = useState(false);
+  const [mobileList, setMobileList] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const graphImage = useRef(null);
+  const subject = model.target?.label || data.companyName || 'Investigation';
+  const reference = data.crn || crn || '';
+  const watchable = onWatch && (data.saved_id || data._id) && data.source !== 'document' && /^[A-Z0-9]{8}$/.test(reference);
+  const flags = [...(data.fatal_flags ?? []), ...(data.cumulative_vectors ?? [])];
+  const ubo = model.nodes.find(n => n.tags?.includes('UBO')) ||
+    model.nodes.find(n => n.label === data.resolved_ubo);
+  const matches = model.nodes.filter(node => {
+    const search = [node.label, entityRole(node)].join(' ').toLowerCase();
+    const values = ['risk/' + node.risk_level, 'place/' + node.jurisdiction, ...(node.tags || []).map(t => 'tag/' + t)];
+    return search.includes(query.trim().toLowerCase()) && (!filter || values.includes(filter));
+  });
 
-  const fileInputRef = useRef(null);
+  useEffect(() => {
+    function escape(event) {
+      if (event.key === 'Escape' && !document.querySelector('dialog[open]')) {
+        setExpanded(false);
+        setMobileList(false);
+        setSelected(null);
+        setEdge(null);
+      }
+    }
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, []);
 
-  const targetName = data.graph?.nodes?.[0]?.label || data.resolved_ubo || 'Target Entity';
-  const panelWidth = selectedEdge ? 320 : 0;
+  function select(id, edge = null) {
+    if (id && !model.ancestors(model.target?.id, collapsed).has(id)) setCollapsed(new Set());
+    setMobileList(false);
+    setSelected(id);
+    setEdge(edge);
+  }
+  function toggle(id) {
+    const next = new Set(collapsed);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setCollapsed(next);
+    select(null);
+  }
+
+  function exportGraph() {
+    const link = document.createElement('a');
+    const xml = new XMLSerializer().serializeToString(graphImage.current);
+    const url = URL.createObjectURL(new Blob([xml], { type: 'image/svg+xml' }));
+    link.href = url;
+    link.download = `unshell-${reference || 'graph'}.svg`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+  }
 
   return (
-    <div
-      style={{
-        width: '100vw',
-        height: '100vh',
-        display: 'flex',
-        flexDirection: 'column',
-        background: 'var(--bg-obsidian)',
-        overflow: 'hidden',
-        fontFamily: 'var(--font-sans)',
-      }}
-    >
-      {/* ── Top Bar (Dark Titanium Telemetry Bar) ────────────────────── */}
-      <div
-        style={{
-          height: 56,
-          background: 'var(--bg-surface)',
-          borderBottom: '1px solid var(--border-hairline)',
-          display: 'flex',
-          alignItems: 'center',
-          flexShrink: 0,
-          zIndex: 30,
-          padding: '0 20px',
-          gap: 14,
-        }}
-      >
-        {/* Brand mark */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <div
-            style={{
-              width: 28,
-              height: 28,
-              background: 'var(--accent-lime)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              color: '#000',
-              fontFamily: 'var(--font-mono)',
-              fontWeight: 900,
-              fontSize: 14,
-            }}
-          >
-            U
-          </div>
-          <span
-            style={{
-              fontFamily: 'var(--font-display)',
-              fontSize: 13,
-              fontWeight: 900,
-              letterSpacing: '0.12em',
-              color: 'var(--text-white)',
-            }}
-          >
-            UNSHELL
-          </span>
+    <main className={`case-shell ${expanded ? 'case-expanded' : ''}`}>
+      <nav className="case-nav">
+        <div className="case-brand"><span>U</span> UNSHELL</div>
+        {onDashboard && <button className="case-link" onClick={onDashboard}>Dashboard</button>}
+        <button className="case-link" onClick={onReset}>New investigation</button>
+        <div className="case-actions">
+          {watchable && <button onClick={() => onWatch(reference)}>+ Watch</button>}
+          <button className="case-primary" onClick={() => setReport(true)}>Export report</button>
         </div>
-
-        <div style={{ width: 1, height: 18, background: 'var(--border-hairline)' }} />
-
-        {/* Investigating Target Badge */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginRight: 'auto' }}>
-          <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'var(--text-dim)', letterSpacing: '0.06em' }}>
-            TARGET_ENTITY:
-          </span>
-          <span
-            style={{
-              background: 'var(--bg-card)',
-              border: '1px solid var(--border-subtle)',
-              color: 'var(--text-white)',
-              fontFamily: 'var(--font-display)',
-              fontSize: 12,
-              fontWeight: 700,
-              padding: '3px 10px',
-            }}
-          >
-            {targetName}
-          </span>
-          {crn && (
-            <span className="telemetry-tag cyan" style={{ fontSize: 10 }}>
-              CRN[{crn}]
-            </span>
-          )}
+      </nav>
+      <section className="case-heading">
+        <div className="case-subject">
+          <span>{data.source === 'document' ? 'Document' : 'Case'} · {reference || 'Unnumbered'}</span>
+          <h1 title={subject}>{subject}</h1>
         </div>
-
-        {/* Compact Scoreboard in Top Bar */}
-        <RiskScoreboard
-          compact
-          riskScore={data.risk_score}
-          riskLabel={data.risk_label}
-          confidence={null}
-          resolvedUbo={data.resolved_ubo}
-          sanctionsHit={data.sanctions_hit}
-        />
-
-        <div style={{ width: 1, height: 18, background: 'var(--border-hairline)' }} />
-
-        {/* User Scoping Pill */}
-        <div
-          style={{
-            fontFamily: 'var(--font-mono)',
-            fontSize: 10,
-            color: user ? 'var(--accent-lime)' : 'var(--text-muted)',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 6,
-          }}
-        >
-          <span style={{ color: 'var(--text-dim)' }}>ARCHIVED_TO:</span>
-          <span>{user ? user.email : 'GUEST_SESSION'}</span>
-        </div>
-
-        <div style={{ width: 1, height: 18, background: 'var(--border-hairline)' }} />
-
-        {/* Return Button */}
-        <button
-          onClick={onReset}
-          className="dotted-btn"
-          style={{
-            padding: '6px 14px',
-            fontSize: 11,
-            whiteSpace: 'nowrap',
-          }}
-        >
-          ← NEW INVESTIGATION
-        </button>
-      </div>
-
-      {/* ── Dead-End Alert Banner (if applicable) ───────────────────── */}
-      {data.is_dead_end && (
-        <div
-          style={{
-            position: 'absolute',
-            top: 70,
-            left: '50%',
-            transform: 'translateX(-50%)',
-            zIndex: 50,
-            background: 'var(--bg-card)',
-            border: '1px solid var(--accent-amber)',
-            padding: '12px 20px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 14,
-            boxShadow: '0 8px 30px rgba(0, 0, 0, 0.7)',
-            maxWidth: 620,
-          }}
-          className="has-pin has-pin--top-left has-pin--top-right"
-        >
-          <div style={{ fontSize: 20 }}>⚠️</div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-            <div style={{ fontFamily: 'var(--font-display)', color: 'var(--text-white)', fontSize: 13, fontWeight: 700 }}>
-              OFFSHORE HOLDING DEAD-END IDENTIFIED
+        <RiskScoreboard data={data} />
+      </section>
+      {(data.is_dead_end || data.warnings?.length > 0 || flags.length > 0 || data.sanctions_status === 'potential_match') &&
+        <div className="case-alert">
+          {data.is_dead_end && <strong>Incomplete ownership chain</strong>}
+          {data.is_dead_end && onSupplement && <label>Attach PDF
+            <input type="file" accept="application/pdf" aria-label="Attach PDF" onChange={e => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (file) onSupplement(file);
+            }} />
+          </label>}
+          {data.sanctions_status === 'potential_match' && <span>{data.sanctions_detail || 'Review OFAC candidate'}</span>}
+          {data.warnings?.map((warning, i) => <span key={'w' + i}>{warning}</span>)}
+          {flags.map((flag, i) => <span key={i}>{pretty(flag)}</span>)}
+        </div>}
+      <div className={`case-workspace ${mobileList ? 'case-show-list' : ''}`}>
+        <EntitySidebar model={model} matches={matches} query={query} setQuery={setQuery} filter={filter}
+          setFilter={setFilter} selected={selected} onPick={select} onClose={() => setMobileList(false)} />
+        <div className="case-canvas">
+          <header>
+            <button className="case-mobile" onClick={() => {select(null); setMobileList(true);}}>Entities</button>
+            <h2>Ownership map</h2>
+            <div className="case-actions">
+              {ubo && <button onClick={() => {setExpanded(false); select(ubo.id);}}>Owner path</button>}
+              {!!collapsed.size && <button onClick={() => setCollapsed(new Set())}>Expand all</button>}
+              <button onClick={exportGraph} disabled={!model.nodes.length} title="Download the full graph as SVG">Save SVG</button>
+              <button aria-pressed={expanded} onClick={() => {select(null); setExpanded(!expanded);}}>
+                {expanded ? 'Exit full screen' : 'Full screen'}
+              </button>
             </div>
-            <div style={{ color: 'var(--accent-amber)', fontSize: 12 }}>
-              Target ownership chain terminates in an opaque jurisdiction without public PSC data.{' '}
-              <span
-                onClick={() => fileInputRef.current?.click()}
-                style={{
-                  textDecoration: 'underline',
-                  cursor: 'pointer',
-                  fontWeight: 700,
-                  color: 'var(--accent-lime)',
-                }}
-              >
-                Upload Registry PDF / Trust Deed to continue
-              </span>
-            </div>
+          </header>
+          <div className="case-flow">
+            <GraphCanvas model={model} collapsed={collapsed} toggle={toggle} selected={selected}
+              selectedEdge={selectedEdge} highlight={!!selected} expanded={expanded}
+              matches={new Set(matches.map(n => n.id))} onPick={id => select(id)}
+              onEdge={edge => select(edge.source, edge)} clear={() => select(null)} />
           </div>
+          <footer>Choose a relationship to inspect evidence. {model.loops.size > 0 && 'Red lines show cycles.'}</footer>
         </div>
-      )}
-
-      {/* Hidden File Input */}
-      <input
-        type="file"
-        ref={fileInputRef}
-        style={{ display: 'none' }}
-        accept="application/pdf"
-        onChange={e => {
-          if (e.target.files && e.target.files.length > 0) {
-            onUploadDocument(e.target.files[0]);
-          }
-        }}
-      />
-
-      {/* ── 3-Column Layout: Sidebar / Graph / Evidence Panel ───────── */}
-      <div
-        style={{
-          flex: 1,
-          minHeight: 0,
-          display: 'grid',
-          gridTemplateColumns: `230px 1fr ${panelWidth}px`,
-          transition: 'grid-template-columns 0.28s cubic-bezier(0.16, 1, 0.3, 1)',
-          overflow: 'hidden',
-        }}
-      >
-        <EntitySidebar
-          nodes={data.graph.nodes}
-          stats={data.stats}
-          fatalFlags={data.fatal_flags}
-          cumulativeVectors={data.cumulative_vectors}
-          resolvedUbo={data.resolved_ubo}
-          activeFilters={activeFilters}
-          onFilterChange={setActiveFilters}
-          onEntityClick={id => setSelectedNodeId(id)}
-        />
-
-        <GraphCanvas
-          nodes={data.graph.nodes}
-          edges={data.graph.edges}
-          activeFilters={activeFilters}
-          focusNodeId={selectedNodeId}
-          onEdgeClick={edge => setSelectedEdge(edge)}
-          onPaneClick={() => setSelectedEdge(null)}
-        />
-
-        <div style={{ overflow: 'hidden' }}>
-          {selectedEdge && (
-            <EvidencePanel
-              edge={selectedEdge}
-              nodes={data.graph.nodes}
-              stats={data.stats}
-              onClose={() => setSelectedEdge(null)}
-            />
-          )}
-        </div>
+        <EvidencePanel model={model} selected={selected} selectedEdge={selectedEdge} crn={reference}
+          onClose={() => select(null)} onEdge={edge => setEdge(edge)} />
       </div>
-
-      {/* ── Bottom Scoreboard ────────────────────────────────────────── */}
-      <RiskScoreboard
-        riskScore={data.risk_score}
-        riskLabel={data.risk_label}
-        fatalFlags={data.fatal_flags}
-        cumulativeVectors={data.cumulative_vectors}
-        confidence={null}
-        sanctionsHit={data.sanctions_hit}
-        sanctionsDetail={data.sanctions_detail}
-        resolvedUbo={data.resolved_ubo}
-      />
-    </div>
+      {!expanded && <CaseAssistant data={data} />}
+      <div hidden><ReportGraph model={model} svgRef={graphImage} /></div>
+      {showReport && <CaseReport model={model} data={data} subject={subject} reference={reference}
+        onClose={() => setReport(false)} />}
+    </main>
   );
 }

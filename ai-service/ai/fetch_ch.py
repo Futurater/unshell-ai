@@ -3,9 +3,23 @@ fetch_ch.py — Complete Companies House data fetcher.
 Pulls EVERY relevant endpoint and structures the data for maximum KYC signal.
 """
 import os
+import re
 import base64
 import requests
-from typing import Optional
+
+
+class RegistryUnavailable(RuntimeError):
+    """An incomplete upstream response must never look like an empty filing."""
+
+
+def normalize_crn(value: str) -> str:
+    crn = re.sub(r"[\s-]+", "", value).upper()
+    if re.fullmatch(r"[0-9]{1,7}", crn):
+        crn = crn.zfill(8)
+    if not re.fullmatch(r"(?:[0-9]{8}|[A-Z][0-9]{7}|[A-Z]{2}[0-9A-Z]{6})", crn):
+        raise ValueError("Invalid UK company registration number.")
+    return crn
+
 
 CH_BASE = "https://api.company-information.service.gov.uk"
 
@@ -19,7 +33,9 @@ OWNERSHIP_BAND_MIDPOINTS = {
 }
 
 def _ch_headers() -> dict:
-    key = os.environ.get("COMPANIES_HOUSE_API_KEY", "")
+    key = os.environ.get("COMPANIES_HOUSE_API_KEY", "").strip()
+    if not key:
+        raise RegistryUnavailable("Companies House credentials are not configured.")
     auth = base64.b64encode(f"{key}:".encode()).decode()
     return {"Authorization": f"Basic {auth}"}
 
@@ -27,6 +43,8 @@ def _ch_headers() -> dict:
 def _parse_ownership_pct(natures: list[str]) -> float:
     for n in natures:
         key = n.lower().replace(" ", "-")
+        if key.startswith("voting-rights"):
+            continue
         for band, pct in OWNERSHIP_BAND_MIDPOINTS.items():
             if band in key:
                 return pct
@@ -51,33 +69,51 @@ def _clean_nature(nature: str) -> str:
     return mapping.get(nature.lower().replace(" ","-"), nature.replace("-", " ").title())
 
 
-def _safe_get(url: str, headers: dict, params: dict = None) -> Optional[dict]:
+def _fetch(url: str, headers: dict, *, profile=False, **params) -> dict:
     try:
-        r = requests.get(url, headers=headers, params=params or {}, timeout=12)
-        return r.json() if r.status_code == 200 else None
-    except Exception:
-        return None
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if profile and response.status_code == 404:
+            raise ValueError("Company not found in Companies House.")
+        if response.status_code == 429:
+            raise RegistryUnavailable("Companies House is rate limited. Try again later.")
+        if response.status_code != 200:
+            raise RegistryUnavailable("Companies House data is unavailable.")
+        data = response.json()
+    except requests.RequestException as exc:
+        raise RegistryUnavailable("Cannot reach Companies House.") from exc
+    if not isinstance(data, dict):
+        raise RegistryUnavailable("Invalid Companies House data.")
+    return data
+
+
+def _fetch_people(url: str, headers: dict) -> dict:
+    people = []
+    for _ in range(10):
+        page = _fetch(url, headers, items_per_page=100, start_index=len(people))
+        rows = page.get("items")
+        if not isinstance(rows, list):
+            raise RegistryUnavailable("Missing Companies House records.")
+        people.extend(rows)
+        if len(people) >= page.get("total_results", len(people)):
+            return {"items": people, "total_results": len(people)}
+        if not rows:
+            break
+    raise RegistryUnavailable("Incomplete Companies House records.")
 
 
 def fetch_company_full(crn: str) -> dict:
-    """
-    Fetch ALL relevant Companies House data for a CRN.
-    Returns a rich dict used by ch_parser and risk engine.
-    """
-    crn = crn.strip().upper()
+    crn = normalize_crn(crn)
     h = _ch_headers()
-    print(f"\n[CH] Fetching full profile for CRN: {crn}")
-
-    # ── Core endpoints ────────────────────────────────────────────────────────
-    profile     = _safe_get(f"{CH_BASE}/company/{crn}", h)
-    psc_data    = _safe_get(f"{CH_BASE}/company/{crn}/persons-with-significant-control", h)
-    officers_r  = _safe_get(f"{CH_BASE}/company/{crn}/officers", h)
-    filings_r   = _safe_get(f"{CH_BASE}/company/{crn}/filing-history", h)
-    charges_r   = _safe_get(f"{CH_BASE}/company/{crn}/charges", h)
-    accounts_r  = _safe_get(f"{CH_BASE}/company/{crn}/accounts", h)
-
-    if not profile:
-        raise ValueError(f"Company '{crn}' not found in Companies House.")
+    url = f"{CH_BASE}/company/{crn}"
+    profile = _fetch(url, h, profile=True)
+    if not profile.get("company_name"):
+        raise RegistryUnavailable("Missing Companies House profile.")
+    psc_data = _fetch_people(f"{url}/persons-with-significant-control", h)
+    officers_r = _fetch_people(f"{url}/officers", h)
+    filings_r = _fetch(f"{url}/filing-history", h)
+    if not isinstance(filings_r.get("items"), list):
+        raise RegistryUnavailable("Missing Companies House filing history.")
+    charges_r = _fetch(f"{url}/charges", h) if profile.get("has_charges") else {}
 
     # ── Address ───────────────────────────────────────────────────────────────
     addr = profile.get("registered_office_address", {})
@@ -109,7 +145,7 @@ def fetch_company_full(crn: str) -> dict:
             "natures_of_control": natures,
             "natures_clean": [_clean_nature(n) for n in natures],
             "jurisdiction": juris,
-            "is_offshore": False,  # ch_parser will determine this with full logic
+            "registration_number": item.get("identification", {}).get("registration_number"),
             "notified_on": item.get("notified_on"),
         })
     # Sort by ownership % descending so dominant PSC is always first
@@ -172,14 +208,13 @@ def fetch_company_full(crn: str) -> dict:
     last_accounts_date = acc.get("last_accounts", {}).get("period_end_on", "")
     accounts_overdue = acc.get("overdue", False)
     accounts_type = acc.get("last_accounts", {}).get("type", "")
-    is_dormant = accounts_type in ("dormant", "no-accounts-type-available")
+    is_dormant = accounts_type == "dormant"
 
     # ── Company status flags ──────────────────────────────────────────────────
     company_status = profile.get("company_status", "active")
     has_insolvency = bool(profile.get("has_insolvency_history", False))
     has_charges = len(charges) > 0
 
-    print(f"[CH] {profile.get('company_name')} | PSCs: {len(pscs)} | Officers: {len(active_officers)} | Filings: {total_filings} | Dormant: {is_dormant}")
 
     return {
         # Core identity

@@ -1,117 +1,61 @@
-import jwt from 'jsonwebtoken';
 import User from '../models/User.js';
+import { generateToken } from '../middleware/auth.js';
+import { audit } from '../services/audit.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'unshell_forensic_jwt_secret_key_2026_secure';
-const JWT_EXPIRES_IN = '30d';
-
-function generateToken(user) {
-  return jwt.sign(
-    { id: user._id, email: user.email, name: user.name },
-    JWT_SECRET,
-    { expiresIn: JWT_EXPIRES_IN }
-  );
+function profile({ _id, name, email, role, createdAt }) {
+  return { id: _id, name, email, role, createdAt };
 }
 
-// ── POST /api/auth/register ────────────────────────────────────────────────
-export async function register(req, res) {
-  const { name, email, password, role } = req.body;
+function credentials(body) {
+  const { email, password } = body ?? {};
+  if (typeof email !== 'string' || typeof password !== 'string' ||
+      !password || Buffer.byteLength(password) > 72 || email.length > 254 ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) return null;
+  return { email: email.trim().toLowerCase(), password };
+}
 
-  if (!name || !email || !password) {
-    return res.status(400).json({ error: 'Please provide name, email, and password.' });
+export async function register(req, res, next) {
+  const values = credentials(req.body);
+  const name = req.body?.name;
+  if (!values || typeof name !== 'string' || !name.trim() || name.length > 100 ||
+      values.password.length < 12) {
+    return res.status(400).json({ error: 'Enter a name, valid email and a password of at least 12 characters (72 bytes maximum).' });
   }
-
-  if (password.length < 6) {
-    return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
-  }
-
   try {
-    const cleanEmail = email.trim().toLowerCase();
-    const existingUser = await User.findOne({ email: cleanEmail });
-
-    if (existingUser) {
-      return res.status(400).json({ error: 'An investigator account with this email already exists.' });
-    }
-
-    const user = await User.create({
-      name: name.trim(),
-      email: cleanEmail,
-      password,
-      role: role?.trim() || 'Forensic Investigator',
-    });
-
-    const token = generateToken(user);
-
-    return res.status(201).json({
-      success: true,
-      token,
-      user: {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        createdAt: user.createdAt,
-      },
-    });
-  } catch (err) {
-    console.error('[Auth Controller] Register error:', err.message);
-    return res.status(500).json({ error: err.message || 'Server error during registration.' });
+    const user = await User.create({ ...values, name: name.trim() });
+    await audit('account.created', user._id);
+    res.status(201).json({ success: true, user: profile(user), token: generateToken(user) });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ error: 'Account already exists.' });
+    next(error);
   }
 }
 
-// ── POST /api/auth/login ───────────────────────────────────────────────────
-export async function login(req, res) {
-  const { email, password } = req.body;
-
-  if (!email || !password) {
-    return res.status(400).json({ error: 'Please provide email and password.' });
-  }
-
+export async function login(req, res, next) {
+  const values = credentials(req.body);
+  if (!values) return res.status(400).json({ error: 'Check your email and password.' });
   try {
-    const cleanEmail = email.trim().toLowerCase();
-    const user = await User.findOne({ email: cleanEmail }).select('+password');
-
-    if (!user) {
+    const user = await User.findOne({ email: values.email }).select('+password');
+    if (!user || !(await user.matchPassword(values.password))) {
       return res.status(401).json({ error: 'Invalid investigator credentials.' });
     }
-
-    const isMatch = await user.matchPassword(password);
-    if (!isMatch) {
-      return res.status(401).json({ error: 'Invalid investigator credentials.' });
-    }
-
-    const token = generateToken(user);
-
-    return res.json({
-      success: true,
-      token,
-      user: {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        createdAt: user.createdAt,
-      },
-    });
-  } catch (err) {
-    console.error('[Auth Controller] Login error:', err.message);
-    return res.status(500).json({ error: err.message || 'Server error during login.' });
+    await audit('account.login', user._id);
+    res.json({ success: true, user: profile(user), token: generateToken(user) });
+  } catch (error) {
+    next(error);
   }
 }
 
-// ── GET /api/auth/me ───────────────────────────────────────────────────────
-export async function getMe(req, res) {
+export function getMe(req, res) {
+  res.json({ success: true, user: profile(req.user) });
+}
+
+export async function logout(req, res, next) {
   try {
-    return res.json({
-      success: true,
-      user: {
-        id: req.user._id,
-        name: req.user.name,
-        email: req.user.email,
-        role: req.user.role,
-        createdAt: req.user.createdAt,
-      },
-    });
-  } catch (err) {
-    return res.status(500).json({ error: 'Failed to retrieve investigator profile.' });
+    await User.updateOne({ _id: req.user._id }, { $inc: { sessionVersion: 1 } });
+    await audit('account.logout', req.user._id);
+    res.json({ success: true });
+  } catch (error) {
+    next(error);
   }
 }

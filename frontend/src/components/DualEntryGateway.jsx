@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import HistoryPanel from './HistoryPanel';
 import { useAuth } from '../context/AuthContext';
-import { investigateByDocument } from '../api/client';
+import { normalizeCrn } from '../api/client';
 
 const DEMOS = [
   { label: 'Monzo Bank Ltd', crn: '09446231', tag: 'FinTech Banking' },
@@ -9,22 +9,22 @@ const DEMOS = [
   { label: 'Seabon Limited', crn: '06026625', tag: 'Maritime Logistics' },
 ];
 
-const CRN_REGEX = /^([A-Z]{2}\d{6}|\d{8})$/i;
+const CRN_REGEX = /^([A-Z]{2}[A-Z\d]{6}|[A-Z]\d{7}|\d{8})$/i;
 
-export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, error }) {
+export default function DualEntryGateway({ onInvestigateAPI, onInvestigateDocument, onLoadHistory, onDashboard }) {
   const { user, logout, openAuthModal } = useAuth();
   const [activeTab, setActiveTab]   = useState('crn'); // 'crn' | 'document'
   const [crn, setCrn]               = useState('');
   const [modalErr, setMErr]         = useState(null);
   const [focused, setFocused]       = useState(false);
   const [showHistory, setHistory]   = useState(false);
-  const [isUploading, setIsUploading] = useState(false);
 
-  const displayError = modalErr || error;
+
+  const displayError = modalErr;
   const canGo = crn.trim().length > 0;
 
   function go(val) {
-    const t = (val ?? crn).trim().toUpperCase();
+    const t = normalizeCrn(val ?? crn);
     if (!t) return;
     if (!CRN_REGEX.test(t)) {
       setMErr(`"${t}" is not a valid UK CRN. Expected 8 numeric digits (e.g. 09446231) or 2-letter prefix + 6 digits (e.g. SC123456).`);
@@ -40,16 +40,11 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
       setMErr('Only official PDF registry filings are accepted for document analysis.');
       return;
     }
-    setIsUploading(true);
-    setMErr(null);
-    try {
-      const result = await investigateByDocument(file);
-      onLoadHistory(result);
-    } catch (err) {
-      setMErr(err.message || 'Document forensic analysis failed.');
-    } finally {
-      setIsUploading(false);
+    if (file.size > 50 * 1024 * 1024) {
+      setMErr('Choose a PDF up to 50 MB.');
+      return;
     }
+    onInvestigateDocument(file);
   }
 
   return (
@@ -62,7 +57,7 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
         position: 'relative',
         overflowX: 'hidden',
       }}
-      className="bg-tech-grid"
+      className="bg-tech-grid gateway"
     >
       {/* ── Top Navigation Bar ────────────────────────────────────────── */}
       <nav
@@ -130,20 +125,11 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
 
           <div style={{ width: 1, height: 18, background: 'var(--border-hairline)', margin: '0 4px' }} />
 
-          {/* Live status chip (Haoqi / Sharplink style) */}
-          <div className="telemetry-tag lime" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <span className="live-dot" />
-            <span>SYS[LIVE]</span>
-            <span style={{ color: 'var(--text-muted)' }}>·</span>
-            <span>CH_UK[ONLINE]</span>
-            <span style={{ color: 'var(--text-muted)' }}>·</span>
-            <span>OFAC_SDN[ACTIVE]</span>
-          </div>
         </div>
 
         {/* Right Nav Actions & User Status */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-          {/* History drawer quick toggle */}
+          {onDashboard && <button className="dotted-btn" onClick={onDashboard}>Dashboard</button>}
           <button
             onClick={() => setHistory(h => !h)}
             className="dotted-btn"
@@ -217,7 +203,7 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
                 boxShadow: '0 4px 14px rgba(49, 61, 90, 0.2)',
               }}
             >
-              INVESTIGATOR SIGN IN →
+              Investigator sign in →
             </button>
           )}
         </div>
@@ -288,10 +274,10 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
             {/* System Coordinate Tag */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 24 }}>
               <span className="telemetry-tag cyan">
-                COORDINATES[0001 X 0001 Y]
+                NEW CASE
               </span>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-muted)' }}>
-                UK::COMPANIES_HOUSE // SDN_OFAC
+                UK COMPANY INVESTIGATIONS
               </span>
             </div>
 
@@ -308,9 +294,9 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
                 marginBottom: 16,
               }}
             >
-              AUTONOMOUS <br />
+              TRACE <br />
               <span style={{ color: 'var(--accent-lime)' }}>OWNERSHIP</span> <br />
-              FORENSICS.
+              CHAINS.
             </h1>
 
             <p
@@ -322,9 +308,8 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
                 marginBottom: 36,
               }}
             >
-              Deep-graph intelligence engine engineered to dismantle shell company architectures,
-              expose ultimate beneficial owners (UBOs), detect circular corporate holding loops,
-              and screen against global sanctions registries in seconds.
+              Enter a UK company number or upload a filing to map ownership, inspect
+              evidence and identify relationships that need a closer look.
             </p>
 
             {/* Technical Capability Specs (Haoqi style) */}
@@ -332,18 +317,18 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
               {[
                 {
                   code: 'SPEC::01',
-                  title: 'Depth-6 Recursive Traversal',
-                  desc: 'Traverses layered offshore jurisdictions and nested holding networks.',
+                  title: 'Ownership chain analysis',
+                  desc: 'Trace direct controllers and a second layer of registered UK companies.',
                 },
                 {
                   code: 'SPEC::02',
-                  title: 'OFAC & Global Sanctions Screening',
-                  desc: 'Cross-verifies individual directors & corporate vehicles against US/EU/UK watchlists.',
+                  title: 'OFAC Name Screening',
+                  desc: 'Checks the resolved owner against local OFAC data when available.',
                 },
                 {
                   code: 'SPEC::03',
-                  title: 'Isolated User Intelligence Archives',
-                  desc: 'Investigations are cryptographic & strictly scoped to your investigator identity.',
+                  title: 'Private case archive',
+                  desc: 'Sign in to save investigations in your private case archive.',
                 },
               ].map((spec) => (
                 <div
@@ -399,7 +384,7 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
                 border: '1px solid var(--border-subtle)',
                 padding: '36px 32px',
                 position: 'relative',
-                boxShadow: '0 20px 50px rgba(0,0,0,0.5)',
+                boxShadow: '0 16px 48px rgba(49,61,90,0.11)',
               }}
             >
               {/* Terminal Banner */}
@@ -424,12 +409,12 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
                       color: 'var(--accent-lime)',
                     }}
                   >
-                    INVESTIGATION_GATEWAY // V2.0
+                    New investigation
                   </span>
                 </div>
 
                 <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'var(--text-muted)' }}>
-                  SEC_LEVEL: 04 // OPERATIONAL
+                  {user ? 'Signed in' : 'Guest session'}
                 </div>
               </div>
 
@@ -514,7 +499,7 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
                       id="crn-input"
                       type="text"
                       value={crn}
-                      onChange={e => setCrn(e.target.value)}
+                      onChange={e => { setCrn(e.target.value); setMErr(null); }}
                       onKeyDown={e => e.key === 'Enter' && go()}
                       onFocus={() => setFocused(true)}
                       onBlur={() => setFocused(false)}
@@ -563,7 +548,7 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
                         textTransform: 'uppercase',
                       }}
                     >
-                      PRELOADED INTELLIGENCE DOSSIERS:
+                      EXAMPLE COMPANY NUMBERS
                     </div>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       {DEMOS.map(d => (
@@ -616,7 +601,7 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
                       gap: 10,
                     }}
                   >
-                    <span>INITIALIZE FORENSIC TRACE</span>
+                    <span>Run investigation</span>
                     <span>→</span>
                   </button>
                 </div>
@@ -669,10 +654,10 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
                     />
                     <div style={{ fontSize: 28, marginBottom: 8, color: 'var(--accent-lime)' }}>⇪</div>
                     <div style={{ fontFamily: 'var(--font-display)', fontSize: 14, fontWeight: 700, color: 'var(--text-white)' }}>
-                      {isUploading ? 'EXTRACTING EVIDENCE...' : 'DRAG PDF HERE OR BROWSE'}
+                      DRAG PDF HERE OR BROWSE
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 4, fontFamily: 'var(--font-mono)' }}>
-                      Maximum 50MB · Official Companies House Accounts or Offshore Registries
+                      Up to 50 MB · Pages are sent to configured AI providers for extraction.
                     </div>
                   </div>
                 </div>
@@ -691,9 +676,9 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
                   color: 'var(--text-muted)',
                 }}
               >
-                <span>LOCK_STATUS:</span>
+                <span></span>
                 <span style={{ color: user ? 'var(--accent-lime)' : 'var(--accent-amber)' }}>
-                  {user ? `SAVED TO ${user.email?.toUpperCase()}` : 'SIGN IN TO PRESERVE TO YOUR ACCOUNT'}
+                  {user ? `Saving to ${user.email?.toUpperCase()}` : 'Sign in to save cases'}
                 </span>
               </div>
 
@@ -717,7 +702,7 @@ export default function DualEntryGateway({ onInvestigateAPI, onLoadHistory, erro
                   }}
                 >
                   <span>📁</span>
-                  <span>{showHistory ? 'HIDE ISOLATED CASE ARCHIVE [-]' : 'OPEN YOUR ISOLATED CASE ARCHIVE [+]'}</span>
+                  <span>{showHistory ? 'HIDE CASE ARCHIVE [-]' : 'OPEN CASE ARCHIVE [+]'}</span>
                 </button>
               </div>
             </div>

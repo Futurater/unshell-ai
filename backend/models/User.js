@@ -13,15 +13,13 @@ const userSchema = new mongoose.Schema({
     unique: true,
     lowercase: true,
     trim: true,
-    match: [
-      /^\w+([.-]?\w+)*@\w+([.-]?\w+)*(\.\w{2,3})+$/,
-      'Please provide a valid email address',
-    ],
+    match: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
   },
+  sessionVersion: { type: Number, default: 0 },
   password: {
     type: String,
     required: [true, 'Please provide a password'],
-    minlength: 6,
+    minlength: 12,
     select: false, // Don't return password by default
   },
   role: {

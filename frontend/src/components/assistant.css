@@ -1,0 +1,15 @@
+.ask-launch, .ask-panel .ask-submit { color: white; background: #313d5a; padding: 11px 15px; font-weight: 600; border-radius: 8px; }
+.ask-launch { position: fixed; z-index: 14; bottom: 16px; right: 16px; box-shadow: 0 4px 14px #313d5a33; }
+.ask-panel { background: white; color: #313d5a; margin: 0 0 0 auto; width: min(440px, 100vw); height: 100dvh; max-height: none; padding: 22px; line-height: 1.55; font-size: 14px; overflow-wrap: anywhere; }
+.ask-panel::backdrop { background: #19233855; }
+.ask-panel header,.ask-chips { display:flex; align-items:center; gap: 10px; flex-wrap: wrap; }
+.ask-panel header { padding-bottom: 15px; border-bottom: 1px solid #ddd9e7; font-weight: 600; }
+.ask-panel header button:last-child { margin-left:auto; font-size: 23px; }
+.ask-panel header [aria-pressed=true],.ask-chips button { color: #524478; border-radius: 6px; background: #efecfa; padding: 6px 10px; }
+.ask-chips { font-size: 12px; gap: 6px; margin-bottom: 18px; }
+.ask-panel form { display: grid; gap: 10px; margin-bottom: 16px; }
+.ask-panel :is(input:not([type=checkbox]),textarea,select) { width: 100%; padding: 12px; border: 1px solid #cdc8db; border-radius: 6px; }
+.ask-panel p { padding: 18px 0; }
+.ask-panel section { border-top: 1px solid #e9e6ef; padding: 14px 0; white-space: pre-wrap; }
+.ask-panel small { display: block; color: #705988; font: 11px/1.65 var(--font-mono); margin-bottom: 5px; }
+.ask-panel [role=alert] { color: #a43925; }

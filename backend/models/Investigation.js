@@ -20,7 +20,23 @@ const investigationSchema = new mongoose.Schema({
   riskLabel:   { type: String, default: null },   // e.g. "HIGH", "MEDIUM", "LOW"
   verdict:     { type: String, default: null },
   resolvedUbo: { type: String, default: null },
+  sanctionsStatus: String,
+  status: String,
+  parentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Investigation' },
+  reviewStatus: { type: String, default: 'pending' },
+  reviews: [{
+    text: { type: String, maxlength: 2000 },
+    decision: { type: String, enum: ['note', 'approved', 'rejected', 'escalated'] },
+    createdAt: { type: Date, default: Date.now },
+  }],
+  confidenceScore: Number,
+  documentType: String, warnings: [String], extractionConfidence: Number,
+  pdfVerified: Boolean,
+  uboType: String,
+  officers: mongoose.Schema.Types.Mixed,
   sanctionsHit: { type: Boolean, default: false },
+  sanctionsDetail: { type: String, default: '' },
+  cumulativeVectors: { type: [String], default: [] },
   isDeadEnd:   { type: Boolean, default: false },
   graph:       { type: mongoose.Schema.Types.Mixed, default: null },  // { nodes, edges }
   flags:       { type: [String], default: [] },
@@ -31,5 +47,8 @@ const investigationSchema = new mongoose.Schema({
   userEmail:   { type: String, default: null },
   createdAt:   { type: Date, default: Date.now },
 });
+
+investigationSchema.index({ userId: 1, createdAt: -1 });
+investigationSchema.index({ userId: 1, crn: 1, source: 1, createdAt: -1 });
 
 export default mongoose.model('Investigation', investigationSchema);

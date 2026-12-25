@@ -1,26 +1,21 @@
 import { useState, useEffect } from 'react';
+import { request } from '../api/client';
 
-const STEPS = [
-  { label: 'Connecting to UK Companies House live registry...', duration: 900 },
-  { label: 'Ingesting PSC records and officer appointments...', duration: 1200 },
-  { label: 'Building corporate ownership graph traversal tree...', duration: 1500 },
-  { label: 'Executing Tarjan cycle detection for circular ownership loops...', duration: 1400 },
-  { label: 'Screening all nodes against OFAC SDN & EU sanctions databases...', duration: 1600 },
-  { label: 'Synthesizing multi-vector risk scores & generating evidence audit trail...', duration: 1800 },
-];
-
-export default function LoadingScreen({ crn }) {
-  const [currentStep, setCurrentStep] = useState(0);
+export default function LoadingScreen({ job }) {
+  const [progress, setProgress] = useState({ stage: 'Sending investigation request…', percent: 0 });
 
   useEffect(() => {
-    let timeout;
-    if (currentStep < STEPS.length - 1) {
-      timeout = setTimeout(() => {
-        setCurrentStep(s => s + 1);
-      }, STEPS[currentStep].duration);
+    let active = true;
+    let timer;
+    async function poll() {
+      const update = await request('/progress/' + job.id).catch(() => null);
+      if (!active) return;
+      if (update?.stage) setProgress(update);
+      timer = setTimeout(poll, 1000);
     }
-    return () => clearTimeout(timeout);
-  }, [currentStep]);
+    timer = setTimeout(poll, 350);
+    return () => { active = false; clearTimeout(timer); };
+  }, [job.id]);
 
   return (
     <div
@@ -55,7 +50,7 @@ export default function LoadingScreen({ crn }) {
             <span>TRACE_EXECUTION // ACTIVE</span>
           </div>
           <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, fontWeight: 700, color: 'var(--twilight-indigo)' }}>
-            TARGET_CRN[{crn || 'UK_REGISTRY'}]
+            {job.label.slice(0, 30)}
           </div>
         </div>
 
@@ -153,58 +148,10 @@ export default function LoadingScreen({ crn }) {
           </div>
         </div>
 
-        {/* Step Progress Checklist */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 11, marginBottom: 28 }}>
-          {STEPS.map((step, idx) => {
-            const isDone = idx < currentStep;
-            const isCurrent = idx === currentStep;
-
-            return (
-              <div
-                key={step.label}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 12,
-                  fontFamily: 'var(--font-mono)',
-                  fontSize: 11,
-                  color: isDone
-                    ? 'var(--twilight-indigo)'
-                    : isCurrent
-                    ? 'var(--jet-black)'
-                    : 'var(--text-muted)',
-                  transition: 'color 0.2s ease',
-                }}
-              >
-                <span
-                  style={{
-                    width: 50,
-                    flexShrink: 0,
-                    fontWeight: 800,
-                    color: isDone
-                      ? 'var(--vintage-lavender)'
-                      : isCurrent
-                      ? 'var(--twilight-indigo)'
-                      : 'var(--text-muted)',
-                    background: isCurrent ? 'rgba(203, 197, 234, 0.45)' : 'transparent',
-                    padding: isCurrent ? '2px 6px' : '2px 0',
-                    borderRadius: 2,
-                    textAlign: isCurrent ? 'center' : 'left',
-                  }}
-                >
-                  {isDone ? '[DONE]' : isCurrent ? '[RUN]' : '[WAIT]'}
-                </span>
-                <span
-                  style={{
-                    letterSpacing: '0.01em',
-                    fontWeight: isCurrent ? 700 : isDone ? 500 : 400,
-                  }}
-                >
-                  {step.label}
-                </span>
-              </div>
-            );
-          })}
+        <div role="status" style={{ color: 'var(--jet-black)', fontSize: 15, textAlign: 'center' }}>
+          {progress.stage}
+          <progress aria-label="Investigation progress" max={100} value={progress.percent || undefined}
+            style={{ display: 'block', width: '100%', margin: '14px 0 24px', accentColor: 'var(--vintage-lavender)' }} />
         </div>
 
         {/* Footer info bar */}
@@ -220,8 +167,8 @@ export default function LoadingScreen({ crn }) {
             color: 'var(--text-dim)',
           }}
         >
-          <span>AUTONOMOUS ENGINE: NETWORKX</span>
-          <span style={{ color: 'var(--vintage-lavender)', fontWeight: 700 }}>COMPILING INTELLIGENCE...</span>
+          <span>INVESTIGATION IN PROGRESS</span>
+          <span style={{ color: 'var(--vintage-lavender)', fontWeight: 700 }}>{progress.percent ? progress.percent + '%' : 'CONNECTING'}</span>
         </div>
       </div>
     </div>
